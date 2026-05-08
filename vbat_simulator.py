@@ -43,39 +43,26 @@ class Aircraft:
         self.sensor_type = sensor_type
         self.speed = AIRCRAFT_SPEED
         self.trail = deque(maxlen=500)  # Store recent positions for visualization
+        self.frame_count = 0  # For timing sweep patterns
         
     def update(self, keys):
-        # Rotation
+        # Rotation (turn left/right)
         if keys[pygame.K_LEFT]:
             self.angle -= 5
         if keys[pygame.K_RIGHT]:
             self.angle += 5
         
-        # Forward/Backward movement
-        if keys[pygame.K_UP]:
-            rad = math.radians(self.angle)
-            self.x += self.speed * math.cos(rad)
-            self.y -= self.speed * math.sin(rad)
-        if keys[pygame.K_DOWN]:
-            rad = math.radians(self.angle)
-            self.x -= self.speed * math.cos(rad)
-            self.y += self.speed * math.sin(rad)
-        
-        # Lateral movement
-        if keys[pygame.K_a]:
-            rad = math.radians(self.angle + 90)
-            self.x += self.speed * math.cos(rad)
-            self.y -= self.speed * math.sin(rad)
-        if keys[pygame.K_d]:
-            rad = math.radians(self.angle - 90)
-            self.x += self.speed * math.cos(rad)
-            self.y -= self.speed * math.sin(rad)
+        # Aircraft always moves forward continuously at 60 knots
+        rad = math.radians(self.angle)
+        self.x += self.speed * math.cos(rad)
+        self.y -= self.speed * math.sin(rad)
         
         # Keep within bounds
         self.x = max(50, min(SCREEN_WIDTH - 50, self.x))
         self.y = max(50, min(SCREEN_HEIGHT - 50, self.y))
         
         self.trail.append((self.x, self.y))
+        self.frame_count += 1
     
     def get_sensor_footprint(self):
         """Returns list of points covered by the sensor"""
@@ -83,16 +70,19 @@ class Aircraft:
         rad = math.radians(self.angle)
         
         if self.sensor_type == SensorType.FIXED_APERTURE:
-            # 15nm to each side = ~30 pixels on each side
-            # Create a rectangular footprint ahead of the aircraft
-            width = 60  # 15nm each side
-            length = 80  # depth
+            # 15nm to each side, facing forward from aircraft nose
+            # Narrow cone ahead of the aircraft
+            width = 60  # 15nm each side at base
+            length = 100  # 50nm depth
             
-            # Points along the sensor footprint
+            # Create cone shape pointing forward
             for i in range(-width//2, width//2):
-                for j in range(length):
-                    offset_x = i
+                for j in range(0, length):
+                    # Taper the beam as it goes forward
+                    taper = (length - j) / length
+                    offset_x = i * taper
                     offset_y = j
+                    
                     # Rotate offset based on aircraft angle
                     rot_x = offset_x * math.cos(rad) - offset_y * math.sin(rad)
                     rot_y = offset_x * math.sin(rad) + offset_y * math.cos(rad)
@@ -102,33 +92,56 @@ class Aircraft:
                         points.append((px, py))
         
         elif self.sensor_type == SensorType.SIDE_SCAN:
-            # 30nm single-sided, creates a half-circle sweep to the right
+            # Step-stare cycle: scans in discrete steps
+            # Cycle through 8 positions (step every ~0.75 seconds)
+            step_duration = int(45)  # frames per step
+            step_index = (self.frame_count // step_duration) % 8
+            
+            # Generate coverage for current step
             radius = 60  # 30nm
-            for angle in range(0, 180, 2):
+            # Each step covers a 22.5 degree slice (180/8)
+            angle_start = step_index * 22.5 + self.angle
+            angle_end = (step_index + 1) * 22.5 + self.angle
+            
+            for angle in range(int(angle_start), int(angle_end), 1):
                 for dist in range(0, radius, 2):
-                    sensor_rad = math.radians(angle + self.angle)
+                    sensor_rad = math.radians(angle)
                     px = int(self.x + dist * math.cos(sensor_rad))
                     py = int(self.y - dist * math.sin(sensor_rad))
                     if 0 <= px < SCREEN_WIDTH and 0 <= py < SCREEN_HEIGHT:
                         points.append((px, py))
         
         elif self.sensor_type == SensorType.FORWARD_SWEEP:
-            # 180-degree sweep ahead, 30nm range
-            radius = 60
-            for angle in range(-90, 90, 2):
-                for dist in range(0, radius, 2):
-                    sensor_rad = math.radians(angle + self.angle)
+            # 180-degree sweep every 4 minutes (14,400 frames at 60fps)
+            # Thin sweeping beam
+            sweep_period = 14400  # frames
+            sweep_angle = (self.frame_count % sweep_period) / sweep_period * 180 - 90
+            
+            # Draw a thin sweeping beam
+            radius = 60  # 30nm range
+            beam_width = 3  # degrees
+            
+            for angle_offset in range(int(sweep_angle - beam_width/2), int(sweep_angle + beam_width/2)):
+                for dist in range(0, radius, 1):
+                    sensor_rad = math.radians(angle_offset + self.angle)
                     px = int(self.x + dist * math.cos(sensor_rad))
                     py = int(self.y - dist * math.sin(sensor_rad))
                     if 0 <= px < SCREEN_WIDTH and 0 <= py < SCREEN_HEIGHT:
                         points.append((px, py))
         
         elif self.sensor_type == SensorType.CIRCULAR_SWEEP:
-            # Circular sweep, 30nm range
-            radius = 60
-            for angle in range(0, 360, 3):
-                for dist in range(0, radius, 2):
-                    sensor_rad = math.radians(angle)
+            # Complete 360-degree rotation every 8 minutes (28,800 frames at 60fps)
+            # Thin sweeping beam orbiting around aircraft
+            orbit_period = 28800  # frames
+            sweep_angle = (self.frame_count % orbit_period) / orbit_period * 360
+            
+            # Draw a thin sweeping beam
+            radius = 60  # 30nm range
+            beam_width = 3  # degrees
+            
+            for angle_offset in range(int(sweep_angle - beam_width/2), int(sweep_angle + beam_width/2)):
+                for dist in range(0, radius, 1):
+                    sensor_rad = math.radians(angle_offset)
                     px = int(self.x + dist * math.cos(sensor_rad))
                     py = int(self.y - dist * math.sin(sensor_rad))
                     if 0 <= px < SCREEN_WIDTH and 0 <= py < SCREEN_HEIGHT:
@@ -225,7 +238,7 @@ class Simulation:
         ui_surface.blit(area_surf, (20, 100))
         
         # Controls hint
-        controls_text = "Controls: Arrow Keys (Move) | A/D (Strafe) | 1-4 (Change Sensor) | R (Reset) | Q (Quit)"
+        controls_text = "Controls: ← → (Turn) | 1-4 (Sensor Mode) | R (Reset) | Q (Quit)"
         controls_surf = self.font_small.render(controls_text, True, LIGHT_GRAY)
         ui_surface.blit(controls_surf, (800, 10))
         
