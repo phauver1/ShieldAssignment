@@ -10,8 +10,12 @@ pygame.init()
 # Constants
 SCREEN_WIDTH = 1400
 SCREEN_HEIGHT = 900
-FPS = 60
-PIXEL_SCALE = 0.5  # Each pixel represents 0.5 nautical miles
+FPS = 20
+PIXEL_SCALE = 1  # Each pixel represents 0.5 nautical miles
+
+# Aircraft speed in pixels per second at 6000 knots (x100 speed)
+AIRCRAFT_SPEED = (60.0 / 3600.0) * (1.0 / PIXEL_SCALE)  # 6000 nm/h => ~3.33 px/s
+ROTATION_SPEED = 30  # degrees per second
 
 # Colors
 BLACK = (0, 0, 0)
@@ -32,9 +36,6 @@ class SensorType(Enum):
     FORWARD_SWEEP = 3
     CIRCULAR_SWEEP = 4
 
-# Aircraft speed in pixels per frame (60 knots converted)
-AIRCRAFT_SPEED = 3  # pixels per frame
-
 class Aircraft:
     def __init__(self, x, y, sensor_type=SensorType.FIXED_APERTURE):
         self.x = x
@@ -43,26 +44,34 @@ class Aircraft:
         self.sensor_type = sensor_type
         self.speed = AIRCRAFT_SPEED
         self.trail = deque(maxlen=500)  # Store recent positions for visualization
-        self.frame_count = 0  # For timing sweep patterns
+        self.time_seconds = 0.0  # For timing sweep patterns
         
-    def update(self, keys):
-        # Rotation (turn left/right)
+    def update(self, keys, dt):
+        turn = 0
         if keys[pygame.K_LEFT]:
-            self.angle -= 5
+            turn = -1
         if keys[pygame.K_RIGHT]:
-            self.angle += 5
+            turn = 1
+        self.apply_control(turn, dt)
+    
+    def apply_control(self, turn_action, dt):
+        # Only heading is controlled; forward speed is fixed and constant.
+        if turn_action < 0:
+            self.angle -= ROTATION_SPEED * dt
+        elif turn_action > 0:
+            self.angle += ROTATION_SPEED * dt
         
         # Aircraft always moves forward continuously at 60 knots
         rad = math.radians(self.angle)
-        self.x += self.speed * math.cos(rad)
-        self.y -= self.speed * math.sin(rad)
+        self.x += self.speed * math.cos(rad) * dt
+        self.y -= self.speed * math.sin(rad) * dt
         
         # Keep within bounds
         self.x = max(50, min(SCREEN_WIDTH - 50, self.x))
         self.y = max(50, min(SCREEN_HEIGHT - 50, self.y))
         
         self.trail.append((self.x, self.y))
-        self.frame_count += 1
+        self.time_seconds += dt
     
     def get_sensor_footprint(self):
         """Returns list of points covered by the sensor"""
@@ -92,19 +101,25 @@ class Aircraft:
                         points.append((px, py))
         
         elif self.sensor_type == SensorType.SIDE_SCAN:
-            # Step-stare cycle: scans in discrete steps
-            # Cycle through 8 positions (step every ~0.75 seconds)
-            step_duration = int(45)  # frames per step
-            step_index = (self.frame_count // step_duration) % 8
+            # Port-side step-stare alternating between a wide short beam and a narrow long beam
+            cycle_period = 8.0  # seconds for a full wide/narrow cycle
+            half_cycle = cycle_period / 2.0
+            cycle_time = self.time_seconds % cycle_period
+            is_long_beam = cycle_time >= half_cycle
             
-            # Generate coverage for current step
-            radius = 60  # 30nm
-            # Each step covers a 22.5 degree slice (180/8)
-            angle_start = step_index * 22.5 + self.angle
-            angle_end = (step_index + 1) * 22.5 + self.angle
+            if is_long_beam:
+                radius = 60  # 30nm range
+                beam_width = 15  # narrow beam
+            else:
+                radius = 30  # 15nm range
+                beam_width = 90  # wide shallow beam
             
-            for angle in range(int(angle_start), int(angle_end), 1):
-                for dist in range(0, radius, 2):
+            port_angle = self.angle + 90
+            start_angle = port_angle - beam_width / 2
+            end_angle = port_angle + beam_width / 2
+            
+            for angle in range(int(start_angle), int(end_angle), 1):
+                for dist in range(0, radius, 1):
                     sensor_rad = math.radians(angle)
                     px = int(self.x + dist * math.cos(sensor_rad))
                     py = int(self.y - dist * math.sin(sensor_rad))
@@ -112,10 +127,9 @@ class Aircraft:
                         points.append((px, py))
         
         elif self.sensor_type == SensorType.FORWARD_SWEEP:
-            # 180-degree sweep every 4 minutes (14,400 frames at 60fps)
-            # Thin sweeping beam
-            sweep_period = 14400  # frames
-            sweep_angle = (self.frame_count % sweep_period) / sweep_period * 180 - 90
+            # 180-degree sweep every 4 minutes using real time
+            sweep_period = 4 * 60  # seconds
+            sweep_angle = (self.time_seconds % sweep_period) / sweep_period * 180 - 90
             
             # Draw a thin sweeping beam
             radius = 60  # 30nm range
@@ -130,18 +144,17 @@ class Aircraft:
                         points.append((px, py))
         
         elif self.sensor_type == SensorType.CIRCULAR_SWEEP:
-            # Complete 360-degree rotation every 8 minutes (28,800 frames at 60fps)
-            # Thin sweeping beam orbiting around aircraft
-            orbit_period = 28800  # frames
-            sweep_angle = (self.frame_count % orbit_period) / orbit_period * 360
+            # Complete 360-degree rotation every 8 minutes using real time
+            orbit_period = 8 * 60  # seconds
+            sweep_angle = (self.time_seconds % orbit_period) / orbit_period * 360
             
-            # Draw a thin sweeping beam
+            # Draw a thin sweeping beam relative to aircraft orientation
             radius = 60  # 30nm range
             beam_width = 3  # degrees
             
             for angle_offset in range(int(sweep_angle - beam_width/2), int(sweep_angle + beam_width/2)):
                 for dist in range(0, radius, 1):
-                    sensor_rad = math.radians(angle_offset)
+                    sensor_rad = math.radians(angle_offset + self.angle)
                     px = int(self.x + dist * math.cos(sensor_rad))
                     py = int(self.y - dist * math.sin(sensor_rad))
                     if 0 <= px < SCREEN_WIDTH and 0 <= py < SCREEN_HEIGHT:
@@ -177,9 +190,13 @@ class Aircraft:
 
 
 class Simulation:
-    def __init__(self):
-        self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
-        pygame.display.set_caption("V-BAT Maritime Search Simulator")
+    def __init__(self, enable_display=True):
+        self.enable_display = enable_display
+        if self.enable_display:
+            self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+            pygame.display.set_caption("V-BAT Maritime Search Simulator")
+        else:
+            self.screen = None
         self.clock = pygame.time.Clock()
         self.running = True
         
@@ -190,8 +207,16 @@ class Simulation:
         self.aircraft = Aircraft(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2, SensorType.FIXED_APERTURE)
         
         # Stats
-        self.elapsed_time = 0
-        self.max_endurance = 36000  # 10 hours in frames (60 fps)
+        self.elapsed_time = 0.0
+        self.max_endurance = 10 * 3600  # 10 hours in seconds
+        
+        # Speed control
+        self.speed_multiplier = 1.0  # Default 1x speed
+        self.slider_dragging = False
+        self.slider_x = 800  # Slider position in UI
+        self.slider_width = 300
+        self.slider_min_speed = 0.5
+        self.slider_max_speed = 200.0
         
         # Create a surface for persistent coverage visualization
         self.coverage_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
@@ -222,9 +247,9 @@ class Simulation:
         ui_surface.blit(title, (20, 10))
         
         # Current sensor and stats
-        hours = self.elapsed_time / (60 * 60 * FPS)
-        minutes = (self.elapsed_time % (60 * 60 * FPS)) / (60 * FPS)
-        time_text = f"Time: {int(hours):02d}:{int(minutes):02d} / 10:00"
+        hours = int(self.elapsed_time // 3600)
+        minutes = int((self.elapsed_time % 3600) // 60)
+        time_text = f"Time: {hours:02d}:{minutes:02d} / 10:00"
         area_nm2 = self.calculate_area_nm2()
         sensor_text = f"Sensor: {self.sensor_names[self.aircraft.sensor_type]}"
         area_text = f"Coverage: {area_nm2:,.1f} nm²  |  Pixels: {len(self.covered_pixels):,}"
@@ -240,11 +265,37 @@ class Simulation:
         # Controls hint
         controls_text = "Controls: ← → (Turn) | 1-4 (Sensor Mode) | R (Reset) | Q (Quit)"
         controls_surf = self.font_small.render(controls_text, True, LIGHT_GRAY)
-        ui_surface.blit(controls_surf, (800, 10))
+        ui_surface.blit(controls_surf, (20, 70))
         
         sensor_info = "Efficiency: Use optimal flight patterns to minimize overlap"
         sensor_surf = self.font_small.render(sensor_info, True, LIGHT_GRAY)
-        ui_surface.blit(sensor_surf, (800, 40))
+        ui_surface.blit(sensor_surf, (20, 95))
+        
+        # Speed control slider
+        speed_text = f"Speed: {self.speed_multiplier:.1f}x"
+        speed_surf = self.font_small.render(speed_text, True, YELLOW)
+        ui_surface.blit(speed_surf, (800, 10))
+        
+        # Draw slider background
+        pygame.draw.rect(ui_surface, GRAY, (800, 70, self.slider_width, 20))
+        pygame.draw.rect(ui_surface, WHITE, (800, 70, self.slider_width, 20), 2)
+        
+        # Calculate slider handle position
+        log_min = math.log(self.slider_min_speed)
+        log_max = math.log(self.slider_max_speed)
+        log_current = math.log(max(self.slider_min_speed, self.speed_multiplier))
+        slider_ratio = (log_current - log_min) / (log_max - log_min)
+        handle_x = 800 + int(slider_ratio * self.slider_width)
+        
+        # Draw slider handle
+        pygame.draw.circle(ui_surface, YELLOW, (handle_x, 80), 8)
+        pygame.draw.circle(ui_surface, WHITE, (handle_x, 80), 8, 2)
+        
+        # Speed labels
+        min_label = self.font_small.render("0.5x", True, LIGHT_GRAY)
+        max_label = self.font_small.render("200x", True, LIGHT_GRAY)
+        ui_surface.blit(min_label, (790, 95))
+        ui_surface.blit(max_label, (1080, 95))
         
         self.screen.blit(ui_surface, (0, SCREEN_HEIGHT - 150))
         
@@ -266,7 +317,7 @@ class Simulation:
         
         self.screen.blit(sensor_surface, (0, 0))
     
-    def handle_input(self):
+    def handle_input(self, dt):
         """Handle all input"""
         keys = pygame.key.get_pressed()
         
@@ -286,8 +337,56 @@ class Simulation:
                     self.aircraft.sensor_type = SensorType.CIRCULAR_SWEEP
                 if event.key == pygame.K_r:
                     self.reset()
+            if event.type == pygame.MOUSEBUTTONDOWN:
+                if event.button == 1:  # Left mouse button
+                    mouse_x, mouse_y = event.pos
+                    # Check if clicking on slider (UI is at bottom, y > SCREEN_HEIGHT - 150)
+                    if mouse_y > SCREEN_HEIGHT - 150:
+                        ui_mouse_x = mouse_x
+                        ui_mouse_y = mouse_y - (SCREEN_HEIGHT - 150)
+                        # Slider area: x=800-1100, y=70-90
+                        if 800 <= ui_mouse_x <= 1100 and 70 <= ui_mouse_y <= 90:
+                            self.slider_dragging = True
+                            self.update_speed_from_slider(ui_mouse_x)
+            if event.type == pygame.MOUSEBUTTONUP:
+                if event.button == 1:
+                    self.slider_dragging = False
+            if event.type == pygame.MOUSEMOTION:
+                if self.slider_dragging:
+                    mouse_x, mouse_y = event.pos
+                    self.update_speed_from_slider(mouse_x)
         
-        self.aircraft.update(keys)
+        self.aircraft.update(keys, dt)
+    
+    def update_speed_from_slider(self, mouse_x):
+        """Update speed multiplier based on slider position"""
+        # Slider range: 800 to 1100 pixels
+        slider_pos = max(0, min(1, (mouse_x - 800) / self.slider_width))
+        # Use logarithmic scale for better control (0.5x to 200x)
+        # log(0.5) ≈ -0.693, log(200) ≈ 5.298
+        log_min = math.log(self.slider_min_speed)
+        log_max = math.log(self.slider_max_speed)
+        log_speed = log_min + slider_pos * (log_max - log_min)
+        self.speed_multiplier = math.exp(log_speed)
+    
+    def step(self, turn_action, dt):
+        """Step the simulation with a discrete turn action: -1=left, 0=straight, 1=right.
+        The aircraft always maintains forward motion; there is no throttle control."""
+        previous_coverage = len(self.covered_pixels)
+        self.aircraft.apply_control(turn_action, dt)
+        self.update_coverage()
+        self.elapsed_time += dt
+        reward = (len(self.covered_pixels) - previous_coverage) * 0.25
+        done = self.elapsed_time >= self.max_endurance
+        if done:
+            self.elapsed_time = self.max_endurance
+        return self.get_observation(), reward, done
+    
+    def get_observation(self):
+        angle_rad = math.radians(self.aircraft.angle)
+        x_norm = self.aircraft.x / SCREEN_WIDTH
+        y_norm = self.aircraft.y / SCREEN_HEIGHT
+        return [x_norm, y_norm, math.cos(angle_rad), math.sin(angle_rad)]
     
     def update_coverage(self):
         """Update covered area"""
@@ -332,18 +431,19 @@ class Simulation:
     def run(self):
         """Main simulation loop"""
         while self.running:
-            self.handle_input()
+            dt = (self.clock.tick(FPS) / 1000.0) * self.speed_multiplier
+            # self.step(0, dt)
+            self.handle_input(dt)
             self.update_coverage()
             self.draw()
             
-            self.elapsed_time += 1
+            self.elapsed_time += dt
             
             # Check if endurance exceeded (10 hours)
             if self.elapsed_time >= self.max_endurance:
                 print(f"Endurance exceeded! Final coverage: {self.calculate_area_nm2():.1f} nm²")
                 self.elapsed_time = self.max_endurance
-            
-            self.clock.tick(FPS)
+                self.running = False
         
         pygame.quit()
         sys.exit()
