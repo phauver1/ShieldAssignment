@@ -10,7 +10,7 @@ pygame.init()
 # Constants
 SCREEN_WIDTH = 1400
 SCREEN_HEIGHT = 900
-FPS = 20
+FPS = 60
 PIXEL_SCALE = 1  # Each pixel represents 0.5 nautical miles
 
 # Aircraft speed in pixels per second at 6000 knots (x100 speed)
@@ -80,25 +80,24 @@ class Aircraft:
         
         if self.sensor_type == SensorType.FIXED_APERTURE:
             # 15nm to each side, facing forward from aircraft nose
-            # Narrow cone ahead of the aircraft
-            width = 60  # 15nm each side at base
-            length = 100  # 50nm depth
-            
-            # Create cone shape pointing forward
-            for i in range(-width//2, width//2):
-                for j in range(0, length):
-                    # Taper the beam as it goes forward
-                    taper = (length - j) / length
-                    offset_x = i * taper
-                    offset_y = j
-                    
-                    # Rotate offset based on aircraft angle
-                    rot_x = offset_x * math.cos(rad) - offset_y * math.sin(rad)
-                    rot_y = offset_x * math.sin(rad) + offset_y * math.cos(rad)
-                    px = int(self.x + rot_x)
-                    py = int(self.y - rot_y)
-                    if 0 <= px < SCREEN_WIDTH and 0 <= py < SCREEN_HEIGHT:
-                        points.append((px, py))
+            radius = 30  # 15nm range
+            beam_width = 90  # wide shallow beam
+
+            beam1 = (self.angle-90.,self.angle-70.)
+            beam2 = (self.angle-50.,self.angle-30.)
+            beam3 = (self.angle-10.,self.angle+10.)
+            beam4 = (self.angle+30.,self.angle+50.)
+            beam5 = (self.angle+70.,self.angle+90.)
+            beams = [beam1, beam2, beam3, beam4, beam5]
+            for (start_angle, end_angle) in beams:
+                for angle in range(int(start_angle), int(end_angle), 1):
+                    for dist in range(0, radius, 1):
+                        sensor_rad = math.radians(angle)
+                        px = int(self.x + dist * math.cos(sensor_rad))
+                        py = int(self.y - dist * math.sin(sensor_rad))
+                        if 0 <= px < SCREEN_WIDTH and 0 <= py < SCREEN_HEIGHT:
+                            points.append((px, py))
+
         
         elif self.sensor_type == SensorType.SIDE_SCAN:
             # Port-side step-stare alternating between a wide short beam and a narrow long beam
@@ -127,9 +126,14 @@ class Aircraft:
                         points.append((px, py))
         
         elif self.sensor_type == SensorType.FORWARD_SWEEP:
-            # 180-degree sweep every 4 minutes using real time
+            # 180-degree bidirectional sweep every 4 minutes using real time
+            # Sweeps forward for 2 minutes, then backward for 2 minutes
             sweep_period = 4 * 60  # seconds
-            sweep_angle = (self.time_seconds % sweep_period) / sweep_period * 180 - 90
+            normalized_time = (self.time_seconds % sweep_period) / sweep_period  # [0, 1]
+            
+            # Create triangular wave: sweeps forward (0->1), then backward (1->0)
+            sweep_fraction = 1 - abs(2 * normalized_time - 1)  # [0, 1]
+            sweep_angle = sweep_fraction * 180 - 90  # [-90, 90]
             
             # Draw a thin sweeping beam
             radius = 60  # 30nm range
@@ -218,6 +222,16 @@ class Simulation:
         self.slider_min_speed = 0.5
         self.slider_max_speed = 200.0
         
+        # Zoom control
+        self.zoom_level = 1.0  # Default 1x zoom (1 pixel = 0.5 nm)
+        self.zoom_slider_dragging = False
+        self.zoom_min = 0.1  # 10x zoomed out (1 pixel = 5 nm)
+        self.zoom_max = 10.0  # 10x zoomed in (1 pixel = 0.05 nm)
+        
+        # Pause and fullscreen
+        self.paused = False
+        self.fullscreen = False
+        
         # Create a surface for persistent coverage visualization
         self.coverage_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT))
         self.coverage_surface.fill(BLACK)
@@ -232,6 +246,29 @@ class Simulation:
             SensorType.CIRCULAR_SWEEP: "Circular Sweep (360° / 30nm)"
         }
     
+    def world_to_screen(self, world_x, world_y):
+        """Convert world coordinates to screen coordinates based on zoom and aircraft position"""
+        # Center the view on the aircraft
+        center_x = self.aircraft.x
+        center_y = self.aircraft.y
+        
+        # Calculate offset from center
+        offset_x = world_x - center_x
+        offset_y = world_y - center_y
+        
+        # Apply zoom
+        scaled_x = offset_x * self.zoom_level
+        scaled_y = offset_y * self.zoom_level
+        
+        # Convert to screen coordinates (center of screen + scaled offset)
+        screen_center_x = SCREEN_WIDTH // 2
+        screen_center_y = (SCREEN_HEIGHT - 180) // 2  # Account for UI height
+        
+        screen_x = screen_center_x + scaled_x
+        screen_y = screen_center_y + scaled_y
+        
+        return int(screen_x), int(screen_y)
+    
     def calculate_area_nm2(self):
         """Calculate covered area in nautical miles squared"""
         # Each pixel represents 0.5nm, so area per pixel is 0.25 nm²
@@ -239,7 +276,8 @@ class Simulation:
     
     def draw_ui(self):
         """Draw user interface"""
-        ui_surface = pygame.Surface((SCREEN_WIDTH, 150))
+        ui_height = 180  # Increased from 150 to prevent overlap
+        ui_surface = pygame.Surface((SCREEN_WIDTH, ui_height))
         ui_surface.fill(DARK_BLUE)
         
         # Title
@@ -263,13 +301,13 @@ class Simulation:
         ui_surface.blit(area_surf, (20, 100))
         
         # Controls hint
-        controls_text = "Controls: ← → (Turn) | 1-4 (Sensor Mode) | R (Reset) | Q (Quit)"
+        controls_text = "Controls: ← → (Turn) | 1-4 (Sensor) | R (Reset) | SPACE (Pause) | F11 (Fullscreen) | Q (Quit)"
         controls_surf = self.font_small.render(controls_text, True, LIGHT_GRAY)
-        ui_surface.blit(controls_surf, (20, 70))
+        ui_surface.blit(controls_surf, (20, 125))
         
         sensor_info = "Efficiency: Use optimal flight patterns to minimize overlap"
         sensor_surf = self.font_small.render(sensor_info, True, LIGHT_GRAY)
-        ui_surface.blit(sensor_surf, (20, 95))
+        ui_surface.blit(sensor_surf, (20, 150))
         
         # Speed control slider
         speed_text = f"Speed: {self.speed_multiplier:.1f}x"
@@ -297,25 +335,114 @@ class Simulation:
         ui_surface.blit(min_label, (790, 95))
         ui_surface.blit(max_label, (1080, 95))
         
-        self.screen.blit(ui_surface, (0, SCREEN_HEIGHT - 150))
+        # Zoom control slider
+        zoom_text = f"Zoom: {self.zoom_level:.1f}x"
+        zoom_surf = self.font_small.render(zoom_text, True, YELLOW)
+        ui_surface.blit(zoom_surf, (400, 10))
+        
+        # Draw zoom slider background
+        pygame.draw.rect(ui_surface, GRAY, (400, 70, 300, 20))
+        pygame.draw.rect(ui_surface, WHITE, (400, 70, 300, 20), 2)
+        
+        # Calculate zoom slider handle position
+        zoom_ratio = (self.zoom_level - self.zoom_min) / (self.zoom_max - self.zoom_min)
+        zoom_handle_x = 400 + int(zoom_ratio * 300)
+        
+        # Draw zoom slider handle
+        pygame.draw.circle(ui_surface, YELLOW, (zoom_handle_x, 80), 8)
+        pygame.draw.circle(ui_surface, WHITE, (zoom_handle_x, 80), 8, 2)
+        
+        # Zoom labels
+        zoom_min_label = self.font_small.render("0.1x", True, LIGHT_GRAY)
+        zoom_max_label = self.font_small.render("10x", True, LIGHT_GRAY)
+        ui_surface.blit(zoom_min_label, (390, 95))
+        ui_surface.blit(zoom_max_label, (680, 95))
+        
+        # Pause indicator
+        if self.paused:
+            pause_text = "PAUSED"
+            pause_surf = self.font_large.render(pause_text, True, RED)
+            ui_surface.blit(pause_surf, (SCREEN_WIDTH // 2 - 60, 10))
+        
+        self.screen.blit(ui_surface, (0, SCREEN_HEIGHT - ui_height))
         
         # Draw sensor info box
         info_text = "[1] Fixed  [2] Side-Scan  [3] Sweep  [4] Circular"
         info_surf = self.font_small.render(info_text, True, YELLOW)
         self.screen.blit(info_surf, (20, SCREEN_HEIGHT - 35))
     
-    def draw_sensor_footprint(self):
+    def draw_sensor_footprint(self, surface):
         """Draw the current sensor footprint"""
         points = self.aircraft.get_sensor_footprint()
         
-        # Create a temporary surface for the sensor visualization
-        sensor_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-        
-        # Draw sensor footprint
+        # Draw sensor footprint (transformed to screen coordinates)
         for point in points:
-            pygame.draw.circle(sensor_surface, (0, 100, 255, 60), point, 2)
+            screen_x, screen_y = self.world_to_screen(point[0], point[1])
+            if 0 <= screen_x < SCREEN_WIDTH and 0 <= screen_y < SCREEN_HEIGHT - 180:
+                radius = max(1, int(2 * self.zoom_level))
+                pygame.draw.circle(surface, (0, 100, 255, 60), (screen_x, screen_y), radius)
+    
+    def draw_aircraft(self, surface):
+        """Draw the aircraft using world-to-screen transformation"""
+        # Draw aircraft body
+        rad = math.radians(self.aircraft.angle)
+        nose_x = self.aircraft.x + 15 * math.cos(rad)
+        nose_y = self.aircraft.y - 15 * math.sin(rad)
+        rear_x = self.aircraft.x - 10 * math.cos(rad)
+        rear_y = self.aircraft.y + 10 * math.sin(rad)
+        left_x = self.aircraft.x - 5 * math.sin(rad)
+        left_y = self.aircraft.y - 5 * math.cos(rad)
+        right_x = self.aircraft.x + 5 * math.sin(rad)
+        right_y = self.aircraft.y + 5 * math.cos(rad)
         
-        self.screen.blit(sensor_surface, (0, 0))
+        # Transform all points to screen coordinates
+        aircraft_points = []
+        for wx, wy in [(nose_x, nose_y), (left_x, left_y), (rear_x, rear_y), (right_x, right_y)]:
+            sx, sy = self.world_to_screen(wx, wy)
+            aircraft_points.append((sx, sy))
+        
+        pygame.draw.polygon(surface, BLUE, aircraft_points)
+        
+        # Draw center circle
+        center_x, center_y = self.world_to_screen(self.aircraft.x, self.aircraft.y)
+        radius = max(3, int(5 * self.zoom_level))
+        pygame.draw.circle(surface, YELLOW, (center_x, center_y), radius)
+        
+        # Draw trail
+        if len(self.aircraft.trail) > 1:
+            trail_points = []
+            for wx, wy in self.aircraft.trail:
+                sx, sy = self.world_to_screen(wx, wy)
+                trail_points.append((sx, sy))
+            for i in range(len(trail_points) - 1):
+                pygame.draw.line(surface, (100, 150, 255), trail_points[i], trail_points[i + 1], max(1, int(2 * self.zoom_level)))
+        
+        # Draw heading indicator
+        heading_x = self.aircraft.x + 30 * math.cos(rad)
+        heading_y = self.aircraft.y - 30 * math.sin(rad)
+        start_x, start_y = self.world_to_screen(self.aircraft.x, self.aircraft.y)
+        end_x, end_y = self.world_to_screen(heading_x, heading_y)
+        pygame.draw.line(surface, RED, (start_x, start_y), (end_x, end_y), max(1, int(2 * self.zoom_level)))
+    
+    def draw_scale_marker(self, surface):
+        """Draw a scale marker showing current zoom level"""
+        # Position in bottom-left of view area
+        scale_x = 20
+        scale_y = (SCREEN_HEIGHT - 180) - 60
+        
+        # Calculate scale: show a 10-pixel line representing actual distance
+        pixels_on_screen = 100  # Length of scale bar in pixels
+        nautical_miles = pixels_on_screen / self.zoom_level * 0.5  # Convert to nautical miles
+        
+        # Draw scale bar
+        pygame.draw.line(surface, WHITE, (scale_x, scale_y), (scale_x + pixels_on_screen, scale_y), 3)
+        pygame.draw.line(surface, WHITE, (scale_x, scale_y - 5), (scale_x, scale_y + 5), 3)
+        pygame.draw.line(surface, WHITE, (scale_x + pixels_on_screen, scale_y - 5), (scale_x + pixels_on_screen, scale_y + 5), 3)
+        
+        # Draw scale text
+        scale_text = f"{nautical_miles:.1f} nm"
+        scale_surf = self.font_small.render(scale_text, True, WHITE)
+        surface.blit(scale_surf, (scale_x, scale_y - 25))
     
     def handle_input(self, dt):
         """Handle all input"""
@@ -337,26 +464,47 @@ class Simulation:
                     self.aircraft.sensor_type = SensorType.CIRCULAR_SWEEP
                 if event.key == pygame.K_r:
                     self.reset()
+                if event.key == pygame.K_SPACE:
+                    self.paused = not self.paused
+                if event.key == pygame.K_F11:
+                    self.toggle_fullscreen()
             if event.type == pygame.MOUSEBUTTONDOWN:
                 if event.button == 1:  # Left mouse button
                     mouse_x, mouse_y = event.pos
-                    # Check if clicking on slider (UI is at bottom, y > SCREEN_HEIGHT - 150)
-                    if mouse_y > SCREEN_HEIGHT - 150:
+                    # Check if clicking on slider (UI is at bottom, y > SCREEN_HEIGHT - 180)
+                    if mouse_y > SCREEN_HEIGHT - 180:
                         ui_mouse_x = mouse_x
-                        ui_mouse_y = mouse_y - (SCREEN_HEIGHT - 150)
-                        # Slider area: x=800-1100, y=70-90
+                        ui_mouse_y = mouse_y - (SCREEN_HEIGHT - 180)
+                        # Speed slider area: x=800-1100, y=70-90
                         if 800 <= ui_mouse_x <= 1100 and 70 <= ui_mouse_y <= 90:
                             self.slider_dragging = True
                             self.update_speed_from_slider(ui_mouse_x)
+                        # Zoom slider area: x=400-700, y=70-90
+                        elif 400 <= ui_mouse_x <= 700 and 70 <= ui_mouse_y <= 90:
+                            self.zoom_slider_dragging = True
+                            self.update_zoom_from_slider(ui_mouse_x)
             if event.type == pygame.MOUSEBUTTONUP:
                 if event.button == 1:
                     self.slider_dragging = False
+                    self.zoom_slider_dragging = False
             if event.type == pygame.MOUSEMOTION:
                 if self.slider_dragging:
                     mouse_x, mouse_y = event.pos
                     self.update_speed_from_slider(mouse_x)
+                if self.zoom_slider_dragging:
+                    mouse_x, mouse_y = event.pos
+                    self.update_zoom_from_slider(mouse_x)
         
         self.aircraft.update(keys, dt)
+    
+    def toggle_fullscreen(self):
+        """Toggle between windowed and fullscreen mode"""
+        self.fullscreen = not self.fullscreen
+        if self.fullscreen:
+            self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN)
+        else:
+            self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+        pygame.display.set_caption("V-BAT Maritime Search Simulator")
     
     def update_speed_from_slider(self, mouse_x):
         """Update speed multiplier based on slider position"""
@@ -368,6 +516,13 @@ class Simulation:
         log_max = math.log(self.slider_max_speed)
         log_speed = log_min + slider_pos * (log_max - log_min)
         self.speed_multiplier = math.exp(log_speed)
+    
+    def update_zoom_from_slider(self, mouse_x):
+        """Update zoom level based on slider position"""
+        # Zoom slider range: 400 to 700 pixels (left side of UI)
+        slider_pos = max(0, min(1, (mouse_x - 400) / 300))
+        # Linear scale for zoom (0.1x to 10x)
+        self.zoom_level = self.zoom_min + slider_pos * (self.zoom_max - self.zoom_min)
     
     def step(self, turn_action, dt):
         """Step the simulation with a discrete turn action: -1=left, 0=straight, 1=right.
@@ -398,24 +553,40 @@ class Simulation:
         """Draw everything"""
         self.screen.fill(BLACK)
         
-        # Draw ocean background (gradient effect)
-        for y in range(SCREEN_HEIGHT - 150):
-            color_val = int(10 + y * 0.05)
-            pygame.draw.line(self.screen, (0, color_val, color_val), (0, y), (SCREEN_WIDTH, y))
+        # Draw ocean background (gradient effect) - only in the viewable area
+        ui_height = 180
+        view_height = SCREEN_HEIGHT - ui_height
         
-        # Draw covered area
+        # Create a view surface for the world
+        view_surface = pygame.Surface((SCREEN_WIDTH, view_height))
+        view_surface.fill(BLACK)
+        
+        # Draw ocean background gradient on view surface
+        for y in range(view_height):
+            color_val = int(10 + y * 0.05)
+            pygame.draw.line(view_surface, (0, color_val, color_val), (0, y), (SCREEN_WIDTH, y))
+        
+        # Draw covered area (transformed to screen coordinates)
         for point in self.covered_pixels:
-            pygame.draw.circle(self.screen, GREEN, point, 1)
+            screen_x, screen_y = self.world_to_screen(point[0], point[1])
+            if 0 <= screen_x < SCREEN_WIDTH and 0 <= screen_y < view_height:
+                pygame.draw.circle(view_surface, GREEN, (screen_x, screen_y), max(1, int(self.zoom_level)))
         
         # Draw sensor footprint
-        self.draw_sensor_footprint()
+        self.draw_sensor_footprint(view_surface)
         
         # Draw aircraft
-        self.aircraft.draw(self.screen)
+        self.draw_aircraft(view_surface)
         
-        # Draw coordinates
+        # Draw scale marker
+        self.draw_scale_marker(view_surface)
+        
+        # Blit the view surface to screen
+        self.screen.blit(view_surface, (0, 0))
+        
+        # Draw coordinates (world coordinates)
         coord_text = self.font_small.render(f"Pos: ({self.aircraft.x:.1f}, {self.aircraft.y:.1f})", True, WHITE)
-        self.screen.blit(coord_text, (SCREEN_WIDTH - 300, SCREEN_HEIGHT - 140))
+        self.screen.blit(coord_text, (SCREEN_WIDTH - 300, SCREEN_HEIGHT - ui_height - 30))
         
         # Draw UI
         self.draw_ui()
@@ -432,18 +603,23 @@ class Simulation:
         """Main simulation loop"""
         while self.running:
             dt = (self.clock.tick(FPS) / 1000.0) * self.speed_multiplier
-            # self.step(0, dt)
-            self.handle_input(dt)
-            self.update_coverage()
+            
+            if not self.paused:
+                # self.step(0, dt)
+                self.handle_input(dt)
+                self.update_coverage()
+                self.elapsed_time += dt
+                
+                # Check if endurance exceeded (10 hours)
+                if self.elapsed_time >= self.max_endurance:
+                    print(f"Endurance exceeded! Final coverage: {self.calculate_area_nm2():.1f} nm²")
+                    self.elapsed_time = self.max_endurance
+                    self.running = False
+            else:
+                # Still handle input when paused (for unpausing, fullscreen toggle, etc.)
+                self.handle_input(0)  # Pass 0 dt when paused
+            
             self.draw()
-            
-            self.elapsed_time += dt
-            
-            # Check if endurance exceeded (10 hours)
-            if self.elapsed_time >= self.max_endurance:
-                print(f"Endurance exceeded! Final coverage: {self.calculate_area_nm2():.1f} nm²")
-                self.elapsed_time = self.max_endurance
-                self.running = False
         
         pygame.quit()
         sys.exit()
